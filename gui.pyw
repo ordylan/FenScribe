@@ -30,6 +30,70 @@ def _normalize_pixel(p):
     except Exception:
         return (0, 0, 0)
 
+def _estimate_skew_angle(image, threshold=200):
+    """Estimate a small page skew by maximizing horizontal projection strength."""
+    resampling = getattr(Image, 'Resampling', Image)
+    sample = image.convert('L')
+    sample.thumbnail((500, 700), resampling.BILINEAR)
+    if sample.width < 40 or sample.height < 40:
+        return 0.0
+
+    binary = sample.point(lambda value: 0 if value < threshold else 255)
+
+    def projection_score(angle):
+        rotated = binary.rotate(
+            angle,
+            resample=resampling.BILINEAR,
+            expand=False,
+            fillcolor=255
+        )
+        width, height = rotated.size
+        pixels = list(rotated.getdata())
+        squared_projection = 0
+        dark_pixels = 0
+        for y in range(height):
+            row_start = y * width
+            row_count = sum(1 for value in pixels[row_start:row_start + width] if value < 128)
+            squared_projection += row_count * row_count
+            dark_pixels += row_count
+        return squared_projection / max(dark_pixels, 1)
+
+    baseline = projection_score(0.0)
+    coarse_angles = [step / 4 for step in range(-12, 13)]
+    coarse_best = max(coarse_angles, key=projection_score)
+    fine_angles = [max(-3.0, min(3.0, coarse_best + step / 20)) for step in range(-5, 6)]
+    best_angle = max(fine_angles, key=projection_score)
+    best_score = projection_score(best_angle)
+
+    # Avoid rotating pages when the estimated improvement is likely just noise.
+    if abs(best_angle) < 0.08 or best_score <= baseline * 1.0015:
+        return 0.0
+    return best_angle
+
+def _deskew_image(image, config):
+    """Return a deskewed RGB image when the optional setting is enabled."""
+    if not config.get('auto_deskew', False):
+        return image
+
+    angle = _estimate_skew_angle(image, int(config.get('threshold', 200)))
+    if angle == 0.0:
+        return image
+
+    if image.mode in ('RGBA', 'LA') or 'transparency' in image.info:
+        rgba = image.convert('RGBA')
+        background = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
+        image = Image.alpha_composite(background, rgba).convert('RGB')
+    else:
+        image = image.convert('RGB')
+
+    resampling = getattr(Image, 'Resampling', Image)
+    return image.rotate(
+        angle,
+        resample=resampling.BICUBIC,
+        expand=True,
+        fillcolor=(255, 255, 255)
+    )
+
 def _find_segments_from_image(image, config):
     """Return segments as list of {'start': int, 'end': int} from a PIL Image using config dict."""
     width, height = image.size
@@ -100,6 +164,7 @@ def _worker_segment_images(items, config, output_dir, dpi, progress_proxy=None, 
                 except Exception:
                     pass
             with Image.open(img_path) as img:
+                img = _deskew_image(img, config)
                 width, height = img.size
                 segments = _find_segments_from_image(img, config)
                 counter = 1
@@ -274,6 +339,7 @@ class PDFProcessorApp:
         self.advanced_visible = False
         self.lr_enabled_var = tk.BooleanVar(value=False)
         self.lr_percent_var = tk.IntVar(value=8)
+        self.auto_deskew_var = tk.BooleanVar(value=False)
         self.enable_log_var = tk.BooleanVar(value=True)
         self.parallel_var = tk.BooleanVar(value=True)
 
@@ -287,6 +353,7 @@ class PDFProcessorApp:
         self.lr_spinbox.grid(row=0, column=2, padx=5)
         ttk.Checkbutton(self.advanced_frame, text="Enable parallel processing (faster)", variable=self.parallel_var).grid(row=0, column=3, sticky='w', padx=10)
         ttk.Label(self.advanced_frame, text="注: 仅影响空白行识别，不影响裁切输出").grid(row=1, column=0, columnspan=3, sticky='w', padx=5)
+        ttk.Checkbutton(self.advanced_frame, text="自动矫正小角度倾斜（最多 ±3°）", variable=self.auto_deskew_var).grid(row=1, column=3, columnspan=2, sticky='w', padx=10)
         self.no_insert_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(self.advanced_frame, text="不插入 Word（仅保存图片）", variable=self.no_insert_var).grid(row=2, column=0, columnspan=3, sticky='w', padx=5, pady=(4,0))
         ttk.Checkbutton(self.advanced_frame, text="显示日志 (高级)", variable=self.enable_log_var, command=self._toggle_log_frame).grid(row=3, column=0, columnspan=3, sticky='w', padx=5, pady=(4,0))
@@ -465,6 +532,7 @@ Welcome to FenScribe!!    https://ordylan.com/FenScribe
                 'template_docx': template_path,
                 'lr_threshold_enabled': bool(self.lr_enabled_var.get()),
                 'lr_threshold_percent': int(self.lr_percent_var.get()),
+                'auto_deskew': bool(self.auto_deskew_var.get()),
                 'no_insert_word': bool(self.no_insert_var.get()),
                 'parallel_enabled': bool(self.parallel_var.get())
             })
@@ -838,6 +906,7 @@ Welcome to FenScribe!!    https://ordylan.com/FenScribe
         """保存分割后的图片片段"""
         try:
             image = Image.open(image_path)
+            image = _deskew_image(image, self.config)
             width, height = image.size
             bottom_margin = int(self.config.get('bottom_margin', 0))
 
